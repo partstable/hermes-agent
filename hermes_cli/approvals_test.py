@@ -103,15 +103,37 @@ def evaluate_command(command: str, env_type: str = "local") -> dict:
     if approval_floors._command_matches_permanent_allowlist(command):
         return result("allow", detail="matches command_allowlist in config.yaml (permanently approved)")
 
-    # 7. Dangerous-pattern detection → would prompt.
-    is_dangerous, pattern_key, description = approval_detection.detect_dangerous_command(command)
-    if is_dangerous:
-        return result(
-            "ask-approval", rule=description,
-            detail="matches a dangerous-command pattern; the runtime would "
-                   f"raise an interactive approval prompt (pattern key: "
-                   f"{pattern_key!r})",
-        )
+    # 7. Dangerous-pattern detection → check if all findings are permanently approved.
+    # This mirrors the runtime at tools/approval.py check_dangerous_command and check_all_command_guards,
+    # which call _command_findings() then _approval_scope() per finding (not just detect_dangerous_command).
+    findings = approval._command_findings(command)
+    if findings:
+        # Check approval scope for each finding (pattern-key 'always' entries like
+        # 'stop/restart system service' are checked here, mirroring the runtime).
+        pending_findings = []
+        for pattern_key, description in findings:
+            # Mimic the runtime's _is_permanently_approved check.
+            # Pattern keys may have aliases (e.g. legacy regex keys), so we check all.
+            if not approval._is_permanently_approved(pattern_key):
+                pending_findings.append((pattern_key, description))
+
+        if pending_findings:
+            # Some findings are not approved; would prompt.
+            first_key, first_desc = pending_findings[0]
+            return result(
+                "ask-approval", rule=first_desc,
+                detail="matches a dangerous-command pattern; the runtime would "
+                       f"raise an interactive approval prompt (pattern key: "
+                       f"{first_key!r})",
+            )
+        else:
+            # All findings are approved via pattern-key 'always' entries.
+            keys = [k for k, _ in findings]
+            return result(
+                "allow",
+                detail=f"matches dangerous patterns ({', '.join(repr(k) for k in keys)}); "
+                       "all approved via saved 'always' approvals (pattern keys)",
+            )
 
     return result("allow", detail="no guard matched; would run without a prompt")
 
