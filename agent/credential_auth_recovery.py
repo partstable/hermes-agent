@@ -11,6 +11,7 @@ still fails fast through rotation, and so does an entitlement 403.
 
 from __future__ import annotations
 
+import contextlib
 import time
 from typing import Any, Optional
 
@@ -102,6 +103,67 @@ def _retry_after_backoff(agent: Any, pool: Any, episode: dict[str, Any], *, fail
     return True, has_retried_429
 
 
+# A sole Anthropic pool credential whose refresh fails has nothing to rotate to: without this
+# backoff that was instant death (exit 78) for a multi-hour session, even though the grant was
+# provably refreshable (#t_1433a038 — two Ripley QC runs died mid-turn on "OAuth access token
+# has expired" while a fresh `hermes` process using the SAME grant answered fine minutes later).
+# The single-use refresh token is one grant shared by every CONCURRENT process of the same
+# profile (one auth.json): a sibling worker racing the same expiry can win the cross-process
+# auth-store flock, rotate the pair, and commit it to disk a few seconds after we lost the race
+# (or after our own wait on that flock outran the refresh POST's own timeout). One short,
+# bounded resync-and-retry lets us adopt the sibling's rotation instead of dying; a genuinely
+# dead/revoked grant still fails exactly as before, just a few seconds later.
+_ANTHROPIC_SOLE_RETRY_BACKOFF_S = 4.0
+
+
+def _anthropic_sole_retry_spent(agent: Any, entry_id: Optional[str]) -> bool:
+    """One resync-and-retry per (turn, pool entry) — never loop on a genuinely dead grant."""
+    spent = getattr(agent, "_anthropic_sole_retry_spent_ids", None)
+    if spent is None:
+        spent = agent._anthropic_sole_retry_spent_ids = set()
+    key = entry_id or "?"
+    if key in spent:
+        return True
+    spent.add(key)
+    return False
+
+
+def _retry_anthropic_sole_credential_once(agent, pool, *, api_key_hint, credential_id, entry_id):
+    """Wait briefly, then re-read the pool's on-disk store once: a concurrent same-profile
+    worker's successful single-use refresh commits within a few seconds, and this adopts it
+    without spending another refresh POST (never replays the already-failed grant). Returns
+    the adopted (rotated) entry, or None when nothing changed on disk."""
+    log = _ra().logger
+    log.info(
+        "Anthropic 401: refresh failed for pool entry %s with nothing to rotate to — waiting "
+        "%.0fs for a concurrent same-profile refresh to land, then retrying once",
+        entry_id, _ANTHROPIC_SOLE_RETRY_BACKOFF_S,
+    )
+    # Best-effort UI breadcrumb only: a minimal/legacy agent shape (some test fixtures, direct
+    # integrations) need not implement ``_vprint`` — the log line above already recorded this.
+    _vprint = getattr(agent, "_vprint", None)
+    if callable(_vprint):
+        with contextlib.suppress(Exception):
+            _vprint(
+                f"{getattr(agent, 'log_prefix', '')}🔐 Anthropic refresh failed (sole credential) — waiting "
+                f"{_ANTHROPIC_SOLE_RETRY_BACKOFF_S:.0f}s for a concurrent refresh, retrying once...",
+                force=True, diagnostic=True,
+            )
+    if not _interruptible_wait(agent, _ANTHROPIC_SOLE_RETRY_BACKOFF_S):
+        return None
+    try:
+        entry = _entry_for(pool, credential_id or entry_id, api_key_hint)
+        if entry is None:
+            return None
+        synced = pool._sync_entry_from_pool_store(entry)
+    except Exception:
+        log.debug("Anthropic sole-credential resync failed for entry %s", entry_id, exc_info=True)
+        return None
+    if synced is None or synced.access_token == entry.access_token:
+        return None  # nothing changed on disk; a peer did not rotate it either
+    return synced
+
+
 def recover_auth_failure(agent, pool, *, status_code, has_retried_429, error_context, api_key_hint,
                          credential_id, rotate_and_swap):
     from agent.agent_runtime_helpers import _is_entitlement_403
@@ -115,13 +177,12 @@ def recover_auth_failure(agent, pool, *, status_code, has_retried_429, error_con
         )
         return False, has_retried_429
     provider = agent.provider
+    found_entry = _entry_for(pool, credential_id, api_key_hint)
+    entry_id = getattr(found_entry, "id", None) or credential_id
     # Only a 401 is the "valid key refused" shape worth backing off on; a non-entitlement 403
     # keeps the capped-refresh path and fails fast.
     nous = provider == "nous" and status_code == 401
-    entry_id = credential_id
     if nous:
-        found = _entry_for(pool, credential_id, api_key_hint)
-        entry_id = getattr(found, "id", None) or credential_id
         episode = _episode(agent, provider, entry_id)
         if episode["refreshes"] >= 1:
             # The one forced refresh of this episode already happened: never re-redeem the grant.
@@ -133,9 +194,32 @@ def recover_auth_failure(agent, pool, *, status_code, has_retried_429, error_con
     refresh_kwargs = {"api_key_hint": api_key_hint}
     if credential_id:
         refresh_kwargs["credential_id"] = credential_id
-    refreshed = pool.try_refresh_matching(**refresh_kwargs)
+    try:
+        refreshed = pool.try_refresh_matching(**refresh_kwargs)
+    except Exception as exc:
+        # A cross-process auth-store lock timeout (concurrent same-profile refresh) must not
+        # escape as a raw, unclassified exception — treat it like "refresh failed" so the
+        # sole-credential backoff below gets a chance to adopt whichever sibling won the race.
+        log.debug("Credential refresh raised for pool entry %s: %s", entry_id, exc)
+        refreshed = None
     if refreshed is None:
-        # Refresh failed; rotate (the failed entry is already marked exhausted).
+        # Refresh failed (or lost a lock race to a concurrent same-profile worker). Give a
+        # sole/no-rotation-target Anthropic credential one short resync-and-retry before
+        # declaring the session unrecoverable (see module-level comment above).
+        if status_code == 401 and provider == "anthropic" and not _anthropic_sole_retry_spent(agent, entry_id):
+            adopted = _retry_anthropic_sole_credential_once(
+                agent, pool, api_key_hint=api_key_hint, credential_id=credential_id, entry_id=entry_id,
+            )
+            if adopted is not None:
+                log.info(
+                    "Credential auth failure — adopted peer-rotated Anthropic pool entry %s after backoff",
+                    getattr(adopted, "id", "?"),
+                )
+                if agent._swap_credential(adopted) is False:
+                    return False, has_retried_429
+                return True, has_retried_429
+        # Rotate (the failed entry is already marked exhausted); for a sole credential this
+        # correctly finds nothing and the caller's terminal path takes over, unchanged.
         return (True, False) if rotate_and_swap(401, "auth refresh failed") else (False, has_retried_429)
     refreshed_id = getattr(refreshed, "id", None)
     if nous:
