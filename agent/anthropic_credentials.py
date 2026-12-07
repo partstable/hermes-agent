@@ -692,12 +692,26 @@ def _force_refresh_anthropic_pool_entry(stale_token: str) -> Optional[str]:
     ``_refresh_entry(..., force=True)`` already does a real, lock-serialized, single-use-safe refresh for
     every source including pool-native ones (see ``test_pool_hermes_pkce_fails_closed_and_reload_cannot_
     resurrect`` for the persist-failure half of that contract) — this just reaches it from the 401 path.
+
+    Re-reads the pool fresh BEFORE touching the network (#t_ae74d863): two kanban workers on the SAME
+    profile can both 401 on one shared pool row near-simultaneously ("OAuth access token has been
+    REVOKED" — distinct from the plain-expiry case above, fleet P0 2026-12-07). Whichever one wins the
+    pool's internal lock refreshes and commits a brand-new token; the LOSER's lookup for an entry still
+    holding *stale_token* then finds nothing (the winner already rotated it out from under it) and used
+    to return None here, which the caller folded back to the UNCHANGED stale token — the loser's "did
+    anything change?" check saw no and its turn died on a token it already knows is dead, even though a
+    perfectly live one was sitting in auth.json. Adopting the fresh value directly when it has already
+    moved past *stale_token* costs nothing (no refresh_token is spent re-rotating an already-current
+    grant); only fall through to a real refresh when the pool is confirmed to still hold the stale one.
     """
     stale_token = (stale_token or "").strip()
     if not stale_token:
         return None
     try:
         from agent.credential_pool import AUTH_TYPE_OAUTH, load_pool
+        fresh = (_resolve_anthropic_pool_token(skip_borrowed=True) or "").strip()
+        if fresh and fresh != stale_token:
+            return fresh
         pool = load_pool("anthropic")
         entries, _pending = pool._available_entries(clear_expired=False, refresh=False)
         target = next(

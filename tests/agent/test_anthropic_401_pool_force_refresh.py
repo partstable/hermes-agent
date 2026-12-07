@@ -131,6 +131,77 @@ def test_stale_token_mismatch_does_not_force_a_spurious_refresh(pool_home, monke
     assert posts == [], "no refresh_token should ever be spent on a stale_token mismatch"
 
 
+def test_revoked_race_adopts_sibling_rotated_token_without_a_spurious_refresh(pool_home, monkeypatch):
+    """Fleet P0 2026-12-07 (t_ae74d863), 401 'OAuth access token has been REVOKED': two kanban workers
+    on the SAME profile (ripley, ts-dev, devops all showed this) race the same stale token's 401.
+    Whichever wins the pool's lock force-refreshes and commits a brand-new token first; the LOSER's own
+    force-refresh attempt then finds no pool entry still holding the stale token it was about to
+    replace (the winner already rotated it out from under it). Before this fix that returned None,
+    which the caller folded back to the UNCHANGED stale token, so the loser's "did anything change?"
+    check saw no and its turn still died (exit 78) on a token it already knows is dead. After this fix,
+    the loser re-reads the pool fresh and adopts the winner's already-rotated token directly instead —
+    and spends no second refresh_token POST on a grant that's already current."""
+    # Simulate the sibling's refresh having already landed on disk: the pool now holds ROTATED_ACCESS,
+    # not the STALE_ACCESS our (losing) caller is still holding from before the race.
+    (pool_home / "auth.json").write_text(json.dumps({
+        "version": 1,
+        "credential_pool": {"anthropic": [{
+            "id": "e1", "label": "profile-grant", "auth_type": "oauth", "priority": 0,
+            "source": "hermes_pkce", "access_token": ROTATED_ACCESS, "refresh_token": ROTATED_REFRESH,
+            "expires_at_ms": int(time.time() * 1000) + 3_600_000,
+        }]},
+    }), encoding="utf-8")
+    (pool_home / "auth.json").chmod(0o600)
+    (pool_home / ".anthropic_oauth.json").write_text(json.dumps({
+        "accessToken": ROTATED_ACCESS, "refreshToken": ROTATED_REFRESH,
+        "expiresAt": int(time.time() * 1000) + 3_600_000,
+    }), encoding="utf-8")
+    (pool_home / ".anthropic_oauth.json").chmod(0o600)
+
+    posts = []
+
+    def _tracking_refresh(refresh_token, use_json=False):
+        posts.append(refresh_token)
+        return _rotating_refresh(refresh_token, use_json=use_json)
+
+    monkeypatch.setattr(AA, "refresh_anthropic_oauth_pure", _tracking_refresh)
+
+    result = AA._force_refresh_anthropic_pool_entry(STALE_ACCESS)
+
+    assert result == ROTATED_ACCESS, "the loser must adopt the winner's already-rotated token"
+    assert posts == [], "no refresh_token should be spent re-refreshing a grant that's already current"
+
+
+def test_revoked_still_refreshes_for_real_when_nobody_else_won_the_race(pool_home, monkeypatch):
+    """The re-read-first guard must not become a silent no-op: when the pool genuinely still holds the
+    stale token (no sibling beat us to it), the real force-refresh must still fire and persist."""
+    monkeypatch.setattr(AA, "refresh_anthropic_oauth_pure", _rotating_refresh)
+
+    result = AA._force_refresh_anthropic_pool_entry(STALE_ACCESS)
+
+    assert result == ROTATED_ACCESS
+    pool = load_pool("anthropic")
+    entry = next(e for e in pool.entries() if e.id == "e1")
+    assert entry.access_token == ROTATED_ACCESS, "the real refresh must still be committed to the pool"
+
+
+def test_revoked_race_with_entry_fully_gone_still_fails_closed(pool_home, monkeypatch):
+    """If the stale token is gone from the pool AND the fresh re-read can't find any live OAuth token
+    either (e.g. the row was removed outright, not just rotated), this must still fail closed (None),
+    never fabricate a token or crash."""
+    (pool_home / "auth.json").write_text(json.dumps({"version": 1}), encoding="utf-8")
+    (pool_home / "auth.json").chmod(0o600)
+    monkeypatch.setattr(AA, "_read_claude_code_credentials_from_keychain", lambda: None)
+
+    posts = []
+    monkeypatch.setattr(AA, "refresh_anthropic_oauth_pure", lambda *a, **k: posts.append(1) or _rotating_refresh(*a, **k))
+
+    result = AA._force_refresh_anthropic_pool_entry(STALE_ACCESS)
+
+    assert result is None
+    assert posts == [], "no refresh should ever be attempted when there is nothing live to refresh"
+
+
 def test_claude_code_source_is_untouched_by_the_pool_force_refresh(pool_home, monkeypatch, tmp_path):
     """A borrowed claude_code row must keep using its own dedicated refresh path
     (_resolve_claude_code_token_from_credentials), never the pool force-refresh added here."""
