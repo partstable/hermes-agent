@@ -860,7 +860,11 @@ class ClientLifecycleMixin:
             return False
         try:
             from agent.anthropic_credentials import resolve_anthropic_token
-            new_token = resolve_anthropic_token(model=self.model)
+            # stale_token=current_key: a pool-native (hermes_pkce/manual) grant is otherwise handed
+            # back unchanged here (resolve_anthropic_token never refreshes those on its own — only the
+            # borrowed claude_code file self-refreshes), so the 401 retry below sees "nothing changed"
+            # and the turn dies on the original 401 instead of a real refresh (#t_1433a038).
+            new_token = resolve_anthropic_token(model=self.model, stale_token=current_key)
         except Exception as exc:
             logger.debug("Anthropic credential refresh failed: %s", exc)
             return False

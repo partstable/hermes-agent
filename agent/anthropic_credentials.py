@@ -678,6 +678,43 @@ def _resolve_anthropic_pool_token(*, skip_borrowed: bool = False) -> Optional[st
     return None
 
 
+def _force_refresh_anthropic_pool_entry(stale_token: str) -> Optional[str]:
+    """Force-refresh the credential-pool entry currently holding *stale_token* and return its new
+    access token, or None.
+
+    ``_resolve_anthropic_pool_token`` is deliberately read-only (diagnostic callers must never mutate
+    auth.json or hit the network — see its docstring), so a pool-native OAuth grant (``hermes_pkce``,
+    ``manual``, ...) is never refreshed by ``resolve_anthropic_token()`` on its own: only the borrowed
+    ``claude_code`` row gets that, via ``_resolve_claude_code_token_from_credentials``. That left the
+    mid-run 401 retry path (``client_lifecycle._try_refresh_anthropic_client_credentials``) calling
+    ``resolve_anthropic_token()`` again, getting back the SAME expired token, concluding "nothing to
+    refresh", and letting the 401 end the turn (fleet incident: exit 78, P0 2026-12-07). The pool's own
+    ``_refresh_entry(..., force=True)`` already does a real, lock-serialized, single-use-safe refresh for
+    every source including pool-native ones (see ``test_pool_hermes_pkce_fails_closed_and_reload_cannot_
+    resurrect`` for the persist-failure half of that contract) — this just reaches it from the 401 path.
+    """
+    stale_token = (stale_token or "").strip()
+    if not stale_token:
+        return None
+    try:
+        from agent.credential_pool import AUTH_TYPE_OAUTH, load_pool
+        pool = load_pool("anthropic")
+        entries, _pending = pool._available_entries(clear_expired=False, refresh=False)
+        target = next(
+            (e for e in entries if e.auth_type == AUTH_TYPE_OAUTH and e.source != "claude_code"
+             and (getattr(e, "access_token", None) or "").strip() == stale_token),
+            None,
+        )
+        if target is None:
+            return None
+        refreshed = pool._refresh_entry(target, force=True)
+    except Exception:
+        logger.debug("Force-refresh of Anthropic pool entry failed", exc_info=True)
+        return None
+    token = (getattr(refreshed, "access_token", None) or "").strip() if refreshed is not None else ""
+    return token or None
+
+
 def _available_anthropic_token(token: Optional[str], model: Optional[str]) -> Optional[str]:
     """Return *token* unless the pool holds an active cooldown for it on *model*.
 
@@ -697,11 +734,18 @@ def _available_anthropic_token(token: Optional[str], model: Optional[str]) -> Op
     return token
 
 
-def resolve_anthropic_token(*, model: Optional[str] = None) -> Optional[str]:
+def resolve_anthropic_token(*, model: Optional[str] = None, stale_token: Optional[str] = None) -> Optional[str]:
     """Resolve an Anthropic token from all sources in priority order (see module docstring).
 
     With *model*, a token the credential pool has benched for that model resolves to ``None``
-    instead of being handed straight back to the caller that just saw it rate-limited."""
+    instead of being handed straight back to the caller that just saw it rate-limited.
+
+    With *stale_token* (the bearer a caller just got a 401 on, e.g. a mid-run credential-refresh
+    retry): when the pool-native resolution would otherwise hand back that SAME token unchanged —
+    which it does unconditionally, since ``_resolve_anthropic_pool_token`` never checks expiry or
+    refreshes (diagnostic callers must stay read-only/network-free) — force one real refresh of the
+    pool entry holding it first. Without this a 401 on a pool-native (hermes_pkce/manual) OAuth grant
+    never refreshes mid-session: every retry re-reads the identical expired token and the turn dies."""
     _read_creds = functools.cache(read_claude_code_credentials)  # read the file at most once per resolve
     token = _first_env("ANTHROPIC_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")
     if token:
@@ -712,8 +756,11 @@ def resolve_anthropic_token(*, model: Optional[str] = None) -> Optional[str]:
     if api_key:
         return _available_anthropic_token(api_key, model)
     # The pool's claude_code row mirrors the same externally owned refresh grant.
+    pool_token = _resolve_anthropic_pool_token(skip_borrowed=True)
+    if pool_token and stale_token and pool_token.strip() == stale_token.strip():
+        pool_token = _force_refresh_anthropic_pool_entry(pool_token) or pool_token
     return _available_anthropic_token(
-        _resolve_anthropic_pool_token(skip_borrowed=True) or _resolve_claude_code_token_from_credentials(_read_creds()),
+        pool_token or _resolve_claude_code_token_from_credentials(_read_creds()),
         model,
     )
 
