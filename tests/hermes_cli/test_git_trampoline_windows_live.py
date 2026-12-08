@@ -57,6 +57,29 @@ class TestGitTrampolineLive:
     def test_locate_real_git_finds_runner_git_core(self):
         from hermes_cli import update_cmd
 
+        # TEMP DIAGNOSTIC (t_0344e33a): dump what's actually under
+        # C:\Program Files\Git on this runner image before asserting, so a
+        # failure tells us exactly which candidate path is missing/wrong
+        # instead of just "None". Removed once the real fix lands.
+        import os
+        from pathlib import Path
+        base = Path(r"C:\Program Files\Git")
+        print(f"[diag] {base} exists={base.exists()}")
+        if base.exists():
+            print(f"[diag] {base} top-level: {sorted(p.name for p in base.iterdir())}")
+            for arch in ("clangarm64", "mingw64", "mingw32"):
+                archdir = base / arch
+                print(f"[diag] {archdir} exists={archdir.exists()}")
+                if archdir.exists():
+                    core = archdir / "libexec" / "git-core"
+                    print(f"[diag] {core} exists={core.exists()}")
+                    if core.exists():
+                        exe = core / "git.exe"
+                        print(f"[diag] {exe} exists={exe.exists()}")
+                        if exe.exists():
+                            probe_result = update_cmd._git_is_trampoline([str(exe)])
+                            print(f"[diag] {exe} _git_is_trampoline={probe_result}")
+
         real = update_cmd._locate_real_git()
         # windows-latest ships Git for Windows under Program Files with the
         # canonical git-core layout the locator searches first.
