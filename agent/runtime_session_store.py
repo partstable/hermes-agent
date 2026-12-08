@@ -107,7 +107,7 @@ def _transient_persist_failure(exc: BaseException) -> bool:
         return True
     try:
         from websockets.exceptions import ConnectionClosed
-    except Exception:
+    except ImportError:
         return False
     return isinstance(exc, ConnectionClosed)
 
