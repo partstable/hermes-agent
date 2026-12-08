@@ -78,3 +78,5 @@ jobs:
           python3 -u scripts/ci/live_comment.py \
             --interval 15 \
             --timeout 3000
+
+# no-op touch: verifying post-merge ci-review-comment.yml runs_on ubuntu-24.04 (t_8d52e5e1)
