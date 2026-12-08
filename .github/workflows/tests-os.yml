@@ -210,8 +210,16 @@ jobs:
             -v --tb=short
         env:
           # These files spawn nested PowerShell trees. CPU-count parallelism
-          # starves cold child startup before the fixture's idle deadline.
-          HERMES_TEST_WORKERS: ${{ matrix.marker == 'windows' && (runner.arch == 'ARM64' && '16' || '16') || '' }}
+          # starves cold child startup before the fixture's idle deadline —
+          # that was the reasoning for overriding upward. But the override
+          # was pinned to '16', sized for the retired blacksmith-32vcpu
+          # Windows pool; this lane now runs on windows-latest (4 vCPU), and
+          # 16 workers there is a 4x oversubscription that was itself
+          # starving PowerShell child startup (60s/300s TimeoutExpired /
+          # SIGKILL across unrelated PRs, t_0344e33a). Empty here means
+          # run_tests_parallel.py falls back to os.cpu_count(), same as the
+          # macOS row below, which is not hitting this failure mode.
+          HERMES_TEST_WORKERS: ''
           HERMES_TEST_SLICE: ${{ matrix.slice || '' }}
           # Belt-and-suspenders with tests/conftest.py's env blanking: no
           # test may reach a real provider API.
