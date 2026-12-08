@@ -37,11 +37,16 @@ concurrency:
 
 jobs:
   test:
-    # Three 32-core slices instead of one box: on one runner the suite is ~10 min of
-    # nearly fully packed work, and a single bigger runner (96-core) scaled ~1.8x for
-    # 3x the price because files contend for the shared machine. Separate machines
-    # scale linearly. run_tests_parallel.py partitions from the checkout alone, so
-    # every slice agrees on the split without a planning job.
+    # Three slices instead of one box: on one runner the suite is ~10 min of
+    # nearly fully packed work, and a single bigger runner scaled worse for
+    # more money because files contend for the shared machine. Separate
+    # machines scale linearly. run_tests_parallel.py partitions from the
+    # checkout alone, so every slice agrees on the split without a planning
+    # job. (t_0344e33a: originally tuned for a 32-core self-hosted pool;
+    # that pool was never actually registered to this org and every job
+    # requesting it queued forever, so t_fb3e324e retargeted this job to
+    # ubuntu-latest — 4 vCPU. Worker count below now follows the real
+    # runner instead of the old pool's size.)
     name: Run tests (${{ matrix.slice }}/3)
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -117,7 +122,13 @@ jobs:
         env:
           HERMES_TEST_SLICE: ${{ matrix.slice }}/3
           HERMES_TEST_FORKSERVER: "1"
-          HERMES_TEST_WORKERS: 32
+          # No override: this job now runs on ubuntu-latest (4 vCPU), not the
+          # retired blacksmith-32vcpu runner the old literal "32" assumed.
+          # run_tests_parallel.py defaults HERMES_TEST_WORKERS to
+          # os.cpu_count() when unset, which matches the real runner and
+          # stops it from spawning 8x more pytest-per-file subprocesses than
+          # it has cores (t_0344e33a: this was starving "driver lease"
+          # heartbeats and tripping hard 30s subprocess timeouts repo-wide).
           HERMES_TEST_FILE_TIMEOUT: 600
           # Ensure tests don't accidentally call real APIs
           OPENROUTER_API_KEY: ""
