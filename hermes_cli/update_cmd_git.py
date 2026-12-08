@@ -625,7 +625,15 @@ def _locate_real_git() -> Optional[Path]:
     candidates = [
         Path(base) / "Git" / arch / "libexec" / "git-core" / "git.exe"
         for base in (r"C:\Program Files", r"C:\Program Files (x86)")
-        for arch in ("clangarm64", "mingw64", "mingw32")
+        # Git for Windows's 64-bit build moved from the mingw-w64 toolchain
+        # (``mingw64``) to the MSYS2 UCRT environment (``ucrt64``) in recent
+        # releases; current windows-latest/windows-latest-arm64 GH-hosted
+        # runner images (checked live, t_0344e33a) ship ONLY ``ucrt64`` —
+        # ``mingw64``/``mingw32``/``clangarm64`` no longer exist there at
+        # all. Check ``ucrt64`` first since it is what's actually installed
+        # today; keep the older names as fallbacks for older/self-hosted
+        # images that still ship them (#87876).
+        for arch in ("ucrt64", "clangarm64", "mingw64", "mingw32")
     ] + _portable_git_candidates()
     return next((c for c in candidates if c.exists() and _probe_fork_bomb([str(c)]) is False), None)
 
