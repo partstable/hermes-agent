@@ -1,0 +1,5 @@
+partstable
+# t_fb3e324e: internal fork CI fix - maps the existing fleet author identity
+# used by PR#3/#4's own commits (ts-dev), discovered only now because CI
+# never reached the Contributor Attribution Check before (blacksmith-only
+# runner labels blocked it from ever running on this fork).
