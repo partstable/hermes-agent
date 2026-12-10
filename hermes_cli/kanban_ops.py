@@ -113,6 +113,11 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             "rate_limited": res.rate_limited,
             "skipped_locked": res.skipped_locked,
             "memory_pressure": res.memory_pressure,
+            "ready_queue_deferred": [
+                {"task_id": tid, "assignee": who, "priority": prio}
+                for (tid, who, prio) in res.ready_queue_deferred
+            ],
+            "ready_queue_deferred_reason": res.ready_queue_deferred_reason,
         }, ascii=True)
         return 0
     print(f"Reclaimed:    {res.reclaimed}")
@@ -154,6 +159,13 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         print("Skipped: another dispatcher holds this board's lock (no writes this tick)")
     if res.memory_pressure:
         print(f"Memory pressure {res.memory_pressure}: new workers restricted this tick")
+    if res.ready_queue_deferred:
+        top_id, _top_who, top_prio = res.ready_queue_deferred[0]
+        print(
+            f"Queued (ready lane not attempted this tick — "
+            f"{res.ready_queue_deferred_reason}): {len(res.ready_queue_deferred)}, "
+            f"top: {top_id} (p{top_prio})"
+        )
     return 0
 
 
