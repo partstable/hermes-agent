@@ -26,6 +26,7 @@ from typing import Mapping
 from typing import Optional
 from typing import TYPE_CHECKING
 
+from hermes_cli.kanban_db_dispatch_review_budget import _any_spawnable_review, _lane_rows
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 
 if TYPE_CHECKING:
@@ -149,6 +150,19 @@ class DispatchResult:
     """Memory pressure that restricted this tick: ``"critical"`` (no new
     workers), ``"elevated"`` (at most one), ``None`` (no restriction).
     Reclaim/promotion bookkeeping still ran; deferred tasks stay queued."""
+    ready_queue_deferred: list[tuple[str, str, int]] = field(default_factory=list)
+    """``(task_id, assignee, priority)`` ready-lane rows the loop never
+    ATTEMPTED because it ended on the budget break with rows still queued —
+    the review-lane reservation (one spawnable review row with budget 1 pins
+    ``ready_budget`` to 0 and the ready loop breaks at row 0) or plain budget
+    exhaustion. Factory F1b (t_529013f1, 2026-12-10): those cards used to
+    print NOTHING — no Spawned/Deferred/Guarded/Skipped anywhere — while the
+    review card showed under Spawned, and the budget gate never refused (no
+    ``spawn_budget_blocker``-style annotation applies). Diagnostics only: the
+    cards stay ``ready`` and spawn on a later tick."""
+    ready_queue_deferred_reason: Optional[str] = None
+    """Why rows landed in ``ready_queue_deferred``: ``slot reserved for review
+    lane`` or ``spawn budget exhausted``; ``None`` when nothing was deferred."""
 
 
 def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
@@ -2293,47 +2307,6 @@ def _tick_spawn_budget(
     return True, spawn_budget
 
 
-def _lane_rows(conn: sqlite3.Connection, status: str) -> list[sqlite3.Row]:
-    """Unclaimed rows of one lane in dispatch order."""
-    return conn.execute(
-        "SELECT id, assignee FROM tasks "
-        f"WHERE status = '{status}' AND claim_lock IS NULL "
-        "ORDER BY priority DESC, created_at ASC"
-    ).fetchall()
-
-
-def _any_spawnable_review(
-    conn: sqlite3.Connection,
-    review_rows: list[sqlite3.Row],
-    *,
-    per_profile_cap: Optional[int] = None,
-    per_profile_running: Optional[dict[str, int]] = None,
-) -> bool:
-    """Mirror review dispatch gates before reserving ready-lane capacity.
-
-    Unavailable profile metadata retains the historic fail-open behavior. A
-    review row that :func:`_dispatch_lane_task` would refuse this tick — its
-    assignee already at the per-profile cap, or respawn-guarded — cannot
-    consume the reservation, so it must not withhold capacity from an
-    otherwise ready task (one such row would pin ``ready_budget`` to 0).
-    """
-    if not review_rows:
-        return False
-    profile_exists = _profile_exists_fn()
-    running = per_profile_running or {}
-    for row in review_rows:
-        assignee = row["assignee"]
-        if not assignee:
-            continue
-        if profile_exists is not None and not profile_exists(assignee):
-            continue
-        if per_profile_cap is not None and running.get(assignee, 0) >= per_profile_cap:
-            continue
-        if check_respawn_guard(conn, row["id"], lane="review") is None:
-            return True
-    return False
-
-
 def _resolve_default_assignee(default_assignee: Optional[str]) -> Optional[str]:
     """``kanban.default_assignee`` when it names a real profile this home may
     claim (``kanban.dispatch_profiles`` gated, same predicate as the spawn
@@ -2412,11 +2385,13 @@ def _dispatch_once_locked(
     # backlog. When spawnable review work exists and there is any budget, hold
     # one slot back.
     ready_budget = spawn_budget
+    reserved_for_review = False
     if spawn_budget is not None and spawn_budget > 0 and _any_spawnable_review(
         conn, review_rows,
         per_profile_cap=per_profile_cap, per_profile_running=per_profile_running,
     ):
         ready_budget = max(spawn_budget - 1, 0)
+        reserved_for_review = True
     lane_kwargs: dict[str, Any] = dict(
         dry_run=dry_run, ttl_seconds=ttl_seconds, board=board,
         failure_limit=failure_limit, spawn_fn=spawn_fn,
@@ -2424,9 +2399,11 @@ def _dispatch_once_locked(
     )
     default_assignee = _resolve_default_assignee(default_assignee)
     spawned = 0
+    ready_attempted = 0
     for row in ready_rows:
         if ready_budget is not None and spawned >= ready_budget:
             break
+        ready_attempted += 1
         row_assignee = row["assignee"]
         if not row_assignee:
             # Honour kanban.default_assignee so an unassigned task doesn't
@@ -2440,6 +2417,22 @@ def _dispatch_once_locked(
             result.auto_assigned_default.append(row["id"])
         if _dispatch_lane_task(conn, row, row_assignee, result, lane="ready", **lane_kwargs):
             spawned += 1
+    # F1b (t_529013f1): ending on the budget break with rows never attempted
+    # used to be silent — the ready card printed NOTHING (no Spawned/
+    # Deferred/Guarded/Skipped) while the review card showed under Spawned
+    # (factory/F1-dispatcher-fault.md § F1b). Name the rows and why; capture
+    # BEFORE the review loop so ``spawned`` is still the ready-lane count the
+    # loop broke on. Diagnostics only: the cards stay ready for a later tick.
+    if ready_budget is not None and spawned >= ready_budget:
+        result.ready_queue_deferred = [
+            (row["id"], row["assignee"], row["priority"] or 0)
+            for row in ready_rows[ready_attempted:]
+        ]
+        if result.ready_queue_deferred:
+            result.ready_queue_deferred_reason = (
+                "slot reserved for review lane" if reserved_for_review
+                else "spawn budget exhausted"
+            )
 
     # A review agent (sdlc-review) approves (→ done) or requests changes
     # (→ ready/todo). Review spawns share max_spawn with ready tasks. The loop
